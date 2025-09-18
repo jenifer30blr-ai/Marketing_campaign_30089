@@ -1,0 +1,263 @@
+SQL Code 
+
+-- Campaigns table to store campaign details
+CREATE TABLE campaigns (
+    campaign_id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    budget NUMERIC(10, 2),
+    start_date DATE,
+    end_date DATE,
+    description TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Channels table to link campaigns to marketing channels
+CREATE TABLE campaign_channels (
+    channel_id SERIAL PRIMARY KEY,
+    campaign_id INTEGER NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
+    channel_name VARCHAR(255) NOT NULL, -- e.g., 'email', 'social_media', 'paid_ads'
+    UNIQUE (campaign_id, channel_name)
+);
+
+-- Customers table to store customer data
+CREATE TABLE customers (
+    customer_id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    demographics JSONB, -- Stores flexible demographic data
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Segments table for customer groups
+CREATE TABLE customer_segments (
+    segment_id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL UNIQUE,
+    criteria JSONB, -- Stores the rules for dynamic segmentation
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Joining table for customers and segments
+CREATE TABLE customer_segment_members (
+    customer_id INTEGER REFERENCES customers(customer_id) ON DELETE CASCADE,
+    segment_id INTEGER REFERENCES customer_segments(segment_id) ON DELETE CASCADE,
+    PRIMARY KEY (customer_id, segment_id)
+);
+
+-- Performance Metrics table to track campaign data
+CREATE TABLE performance_metrics (
+    metric_id SERIAL PRIMARY KEY,
+    campaign_id INTEGER NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
+    channel_id INTEGER NOT NULL REFERENCES campaign_channels(channel_id) ON DELETE CASCADE,
+    emails_sent INTEGER DEFAULT 0,
+    emails_opened INTEGER DEFAULT 0,
+    emails_clicked INTEGER DEFAULT 0,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+Frontend Code
+
+import streamlit as st
+import requests
+import json
+from datetime import date
+
+# Define the base URL of your Flask backend
+BACKEND_URL = "http://localhost:5000"
+
+# --- Page Structure and UI Elements ---
+
+st.title("Marketing Campaign Manager")
+
+# Create tabs for different functionalities
+tab1, tab2 = st.tabs(["Create Campaign", "View Dashboard"])
+
+with tab1:
+    st.header("Create a New Marketing Campaign")
+    with st.form("create_campaign_form"):
+        campaign_name = st.text_input("Campaign Name", placeholder="e.g., Summer Sale 2025", key='campaign_name')
+        budget = st.number_input("Budget ($)", min_value=0.00, format="%.2f", key='budget')
+        col1, col2 = st.columns(2)
+        with col1:
+            start_date = st.date_input("Start Date", value=date.today(), key='start_date')
+        with col2:
+            end_date = st.date_input("End Date", value=date.today(), key='end_date')
+        
+        description = st.text_area("Description", placeholder="Describe the campaign's goals and target audience", key='description')
+        
+        channels = st.multiselect("Marketing Channels", ['email', 'social_media', 'paid_ads'], key='channels')
+        
+        submit_button = st.form_submit_button("Create Campaign")
+        
+        if submit_button:
+            if not campaign_name:
+                st.error("Campaign Name is required.")
+            else:
+                campaign_data = {
+                    "name": campaign_name,
+                    "budget": budget,
+                    "start_date": str(start_date),
+                    "end_date": str(end_date),
+                    "description": description,
+                    "channels": channels
+                }
+                
+                try:
+                    response = requests.post(f"{BACKEND_URL}/api/campaigns", json=campaign_data)
+                    response.raise_for_status()
+                    result = response.json()
+                    st.success(f"Campaign '{campaign_name}' created successfully with ID: {result['campaign_id']}")
+                    st.session_state.campaign_id = result['campaign_id']
+                except requests.exceptions.RequestException as e:
+                    st.error(f"Failed to create campaign. Error: {e}")
+
+with tab2:
+    st.header("Campaign Performance Dashboard")
+    
+    if "campaign_id" not in st.session_state:
+        st.session_state.campaign_id = None
+        
+    campaign_id_input = st.text_input("Enter Campaign ID to view dashboard:", placeholder="e.g., 1")
+    load_button = st.button("Load Dashboard")
+
+    if load_button and campaign_id_input:
+        st.session_state.campaign_id = int(campaign_id_input)
+    
+    if st.session_state.campaign_id:
+        st.write(f"Displaying data for Campaign ID: **{st.session_state.campaign_id}**")
+        
+        try:
+            response = requests.get(f"{BACKEND_URL}/api/campaigns/{st.session_state.campaign_id}/dashboard")
+            response.raise_for_status()
+            dashboard_data = response.json()
+
+            if dashboard_data and dashboard_data['campaign']:
+                st.subheader(f"Campaign: {dashboard_data['campaign']['name']}")
+                st.write(f"**Budget:** ${dashboard_data['campaign']['budget'] or 'N/A'}")
+                st.write(f"**Dates:** {dashboard_data['campaign']['start_date']} to {dashboard_data['campaign']['end_date']}")
+                st.write(f"**Channels:** {', '.join(dashboard_data['channels'])}")
+
+                # Display performance metrics
+                st.subheader("Performance Metrics")
+                metrics = dashboard_data['metrics']
+                if metrics and metrics['emails_sent']:
+                    emails_sent = metrics['emails_sent']
+                    emails_opened = metrics['emails_opened'] or 0
+                    emails_clicked = metrics['emails_clicked'] or 0
+                    
+                    col1, col2, col3 = st.columns(3)
+                    with col1:
+                        st.metric(label="Emails Sent", value=emails_sent)
+                    with col2:
+                        open_rate = (emails_opened / emails_sent) * 100 if emails_sent > 0 else 0
+                        st.metric(label="Open Rate", value=f"{open_rate:.2f}%")
+                    with col3:
+                        click_rate = (emails_clicked / emails_sent) * 100 if emails_sent > 0 else 0
+                        st.metric(label="Click-Through Rate (CTR)", value=f"{click_rate:.2f}%")
+                else:
+                    st.info("No performance data available yet.")
+            else:
+                st.warning("Campaign not found. Please check the ID.")
+        except requests.exceptions.RequestException as e:
+            st.error(f"Could not connect to the backend or fetch data. Error: {e}")
+
+Backend Code
+
+from flask import Flask, request, jsonify
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from datetime import datetime
+import json
+
+app = Flask(__name__)
+
+# --- Database Connection ---
+def get_db_connection():
+    conn = psycopg2.connect(
+        host="localhost",
+        database="Marketing_Campaign_Manager",
+        user="postgres",
+        password="Jeni@2002"
+    )
+    return conn
+
+# --- API Endpoints ---
+
+@app.route('/api/campaigns', methods=['POST'])
+def create_campaign():
+    data = request.json
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            INSERT INTO campaigns (name, budget, start_date, end_date, description)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING campaign_id;
+        """, (data['name'], data.get('budget'), data.get('start_date'), data.get('end_date'), data.get('description')))
+        campaign_id = cur.fetchone()[0]
+        
+        # Insert marketing channels
+        for channel in data.get('channels', []):
+            cur.execute("INSERT INTO campaign_channels (campaign_id, channel_name) VALUES (%s, %s);", (campaign_id, channel))
+        
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"message": "Campaign created successfully", "campaign_id": campaign_id}), 201
+    except (Exception, psycopg2.DatabaseError) as error:
+        return jsonify({"error": str(error)}), 500
+
+@app.route('/api/customers', methods=['POST'])
+def add_customer():
+    data = request.json
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO customers (name, email, demographics)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name, demographics=EXCLUDED.demographics;
+        """, (data['name'], data['email'], json.dumps(data.get('demographics', {}))))
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"message": "Customer added/updated successfully"}), 201
+    except (Exception, psycopg2.DatabaseError) as error:
+        return jsonify({"error": str(error)}), 500
+
+@app.route('/api/campaigns/<int:campaign_id>/dashboard', methods=['GET'])
+def get_campaign_dashboard(campaign_id):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        
+        # Get campaign details
+        cur.execute("SELECT * FROM campaigns WHERE campaign_id = %s;", (campaign_id,))
+        campaign = cur.fetchone()
+
+        # Get performance metrics
+        cur.execute("""
+            SELECT SUM(emails_sent) AS emails_sent, SUM(emails_opened) AS emails_opened, SUM(emails_clicked) AS emails_clicked
+            FROM performance_metrics
+            WHERE campaign_id = %s;
+        """, (campaign_id,))
+        metrics = cur.fetchone()
+
+        # Get channels
+        cur.execute("SELECT channel_name FROM campaign_channels WHERE campaign_id = %s;", (campaign_id,))
+        channels = [row['channel_name'] for row in cur.fetchall()]
+
+        cur.close()
+        conn.close()
+
+        dashboard_data = {
+            "campaign": campaign,
+            "channels": channels,
+            "metrics": metrics,
+        }
+        return jsonify(dashboard_data), 200
+    except (Exception, psycopg2.DatabaseError) as error:
+        return jsonify({"error": str(error)}), 500
+
+if __name__ == '__main__':
+    app.run(debug=True)
